@@ -20,12 +20,60 @@ import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.google.android.gms.location.FusedLocationProviderClient
+import com.google.android.gms.location.LocationServices
 import kotlinx.coroutines.flow.MutableStateFlow
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
 
 object MockState {
     val running = MutableStateFlow(false)
     val error = MutableStateFlow<String?>(null)
+}
+
+data class PlaceName(val full: String, val short: String)
+
+private val nameCache = HashMap<String, PlaceName>()
+
+/** Blocking reverse geocode (Nominatim). Call from a background thread only. */
+fun reverseNameBlocking(lat: Double, lon: Double): PlaceName? {
+    val key = String.format(Locale.US, "%.4f,%.4f", lat, lon)
+    synchronized(nameCache) { nameCache[key]?.let { return it } }
+    return try {
+        val url = URL(
+            "https://nominatim.openstreetmap.org/reverse?format=jsonv2&addressdetails=1&zoom=17&lat=" +
+                String.format(Locale.US, "%.6f", lat) + "&lon=" + String.format(Locale.US, "%.6f", lon)
+        )
+        val c = url.openConnection() as HttpURLConnection
+        c.setRequestProperty("User-Agent", "BLVCKLocation/1.0 (Android)")
+        c.setRequestProperty("Accept-Language", "en")
+        c.connectTimeout = 8000
+        c.readTimeout = 8000
+        val o = JSONObject(c.inputStream.bufferedReader().use { it.readText() })
+        if (o.has("error")) return null
+        val full = o.optString("display_name")
+        if (full.isEmpty()) return null
+        val a = o.optJSONObject("address")
+        fun g(vararg keys: String): String? {
+            for (k in keys) {
+                val v = a?.optString(k, "") ?: ""
+                if (v.isNotEmpty()) return v
+            }
+            return null
+        }
+        val first = o.optString("name", "").ifEmpty { g("road", "neighbourhood", "suburb") ?: "" }
+        val city = g("city", "town", "village", "municipality", "county", "state_district")
+        val state = g("state")
+        val country = g("country")
+        val short = listOfNotNull(first.ifEmpty { null }, city, state, country).distinct().joinToString(", ")
+        val res = PlaceName(full, short.ifEmpty { full })
+        synchronized(nameCache) { nameCache[key] = res }
+        res
+    } catch (e: Exception) {
+        null
+    }
 }
 
 fun applyMock(ctx: Context, lat: Double, lon: Double) {
@@ -54,6 +102,9 @@ class MockService : Service() {
     private var lon = 0.0
     private var since = 0L
     private var live = false
+    private var place: String? = null
+    private var gen = 0
+    private var fused: FusedLocationProviderClient? = null
     private val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
 
     private val loop = object : Runnable {
@@ -76,6 +127,7 @@ class MockService : Service() {
         }
         lat = intent.getDoubleExtra("lat", 0.0)
         lon = intent.getDoubleExtra("lon", 0.0)
+        place = null
         if (since == 0L) since = System.currentTimeMillis()
 
         goForeground()
@@ -91,7 +143,23 @@ class MockService : Service() {
         handler.removeCallbacks(loop)
         handler.post(loop)
         MockState.running.value = true
+        fetchPlace()
         return START_NOT_STICKY
+    }
+
+    private fun fetchPlace() {
+        val g = ++gen
+        val la = lat
+        val lo = lon
+        Thread {
+            val n = reverseNameBlocking(la, lo)
+            handler.post {
+                if (g == gen && live) {
+                    place = n?.short ?: "Unnamed place"
+                    getSystemService(NotificationManager::class.java).notify(NID, buildNotification())
+                }
+            }
+        }.start()
     }
 
     private fun goForeground() {
@@ -105,10 +173,16 @@ class MockService : Service() {
 
     private fun buildNotification(): Notification {
         val coords = String.format(Locale.US, "%.5f, %.5f", lat, lon)
+        val name = place ?: "Locating place..."
+
         val small = RemoteViews(packageName, R.layout.notif_live)
+        small.setTextViewText(R.id.n_place, name)
         small.setTextViewText(R.id.n_coords, coords)
         small.setViewVisibility(R.id.n_sub, android.view.View.GONE)
+        small.setViewVisibility(R.id.n_head, android.view.View.GONE)
+
         val big = RemoteViews(packageName, R.layout.notif_live)
+        big.setTextViewText(R.id.n_place, name)
         big.setTextViewText(R.id.n_coords, coords)
 
         val open = PendingIntent.getActivity(
@@ -125,7 +199,7 @@ class MockService : Service() {
 
         return NotificationCompat.Builder(this, CH)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("BLVCK LOCATION")
+            .setContentTitle(name)
             .setContentText(coords)
             .setStyle(NotificationCompat.DecoratedCustomViewStyle())
             .setCustomContentView(small)
@@ -146,7 +220,7 @@ class MockService : Service() {
 
     private fun setupProviders(): Boolean {
         val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        return try {
+        val ok = try {
             for (p in providers) {
                 try { lm.removeTestProvider(p) } catch (_: Exception) {}
                 lm.addTestProvider(p, false, false, false, false, true, true, true,
@@ -157,23 +231,37 @@ class MockService : Service() {
         } catch (e: Exception) {
             false
         }
+        if (ok) {
+            // WhatsApp / Google Maps use Google's Fused provider, so mock that too
+            try {
+                val f = LocationServices.getFusedLocationProviderClient(this)
+                f.setMockMode(true)
+                fused = f
+            } catch (_: Exception) {
+                fused = null
+            }
+        }
+        return ok
+    }
+
+    private fun mk(provider: String): Location {
+        val l = Location(provider)
+        l.latitude = lat
+        l.longitude = lon
+        l.altitude = 10.0
+        l.accuracy = 3f
+        l.speed = 0f
+        l.time = System.currentTimeMillis()
+        l.elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
+        return l
     }
 
     private fun push() {
         val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         for (p in providers) {
-            try {
-                val l = Location(p)
-                l.latitude = lat
-                l.longitude = lon
-                l.altitude = 10.0
-                l.accuracy = 3f
-                l.speed = 0f
-                l.time = System.currentTimeMillis()
-                l.elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
-                lm.setTestProviderLocation(p, l)
-            } catch (_: Exception) {}
+            try { lm.setTestProviderLocation(p, mk(p)) } catch (_: Exception) {}
         }
+        try { fused?.setMockLocation(mk(LocationManager.GPS_PROVIDER)) } catch (_: Exception) {}
     }
 
     private fun cleanup() {
@@ -183,6 +271,8 @@ class MockService : Service() {
                 try { lm.setTestProviderEnabled(p, false) } catch (_: Exception) {}
                 try { lm.removeTestProvider(p) } catch (_: Exception) {}
             }
+            try { fused?.setMockMode(false) } catch (_: Exception) {}
+            fused = null
             live = false
         }
     }

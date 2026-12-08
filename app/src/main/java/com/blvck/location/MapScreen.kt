@@ -1,6 +1,8 @@
 package com.blvck.location
 
 import android.content.Context
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import androidx.compose.animation.AnimatedContent
@@ -69,7 +71,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.osmdroid.events.MapEventsReceiver
-import org.osmdroid.tileprovider.tilesource.XYTileSource
+import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.CustomZoomButtonsController
 import org.osmdroid.views.MapView
@@ -87,27 +89,6 @@ class MapHolder {
     var marker: Marker? = null
     var focusId = -1
 }
-
-private val DARK_TILES = XYTileSource(
-    "BlvckDark", 0, 19, 256, ".png",
-    arrayOf(
-        "https://a.basemaps.cartocdn.com/dark_all/",
-        "https://b.basemaps.cartocdn.com/dark_all/",
-        "https://c.basemaps.cartocdn.com/dark_all/",
-        "https://d.basemaps.cartocdn.com/dark_all/"
-    ),
-    "© OpenStreetMap contributors © CARTO"
-)
-private val LIGHT_TILES = XYTileSource(
-    "BlvckLight", 0, 19, 256, ".png",
-    arrayOf(
-        "https://a.basemaps.cartocdn.com/light_all/",
-        "https://b.basemaps.cartocdn.com/light_all/",
-        "https://c.basemaps.cartocdn.com/light_all/",
-        "https://d.basemaps.cartocdn.com/light_all/"
-    ),
-    "© OpenStreetMap contributors © CARTO"
-)
 
 suspend fun searchPlaces(q: String): List<Place>? = withContext(Dispatchers.IO) {
     try {
@@ -138,6 +119,24 @@ private fun dotIcon(ctx: Context, dark: Boolean): Drawable {
     return g
 }
 
+private fun tileFilter(dark: Boolean): ColorMatrixColorFilter {
+    val cm = ColorMatrix()
+    cm.setSaturation(0f)
+    if (dark) {
+        cm.postConcat(
+            ColorMatrix(
+                floatArrayOf(
+                    -1f, 0f, 0f, 0f, 255f,
+                    0f, -1f, 0f, 0f, 255f,
+                    0f, 0f, -1f, 0f, 255f,
+                    0f, 0f, 0f, 1f, 0f
+                )
+            )
+        )
+    }
+    return ColorMatrixColorFilter(cm)
+}
+
 @Composable
 fun WorldMap(dark: Boolean, point: GeoPoint?, focus: FocusReq?, onTap: (GeoPoint) -> Unit, modifier: Modifier) {
     val ctx = LocalContext.current
@@ -146,6 +145,7 @@ fun WorldMap(dark: Boolean, point: GeoPoint?, focus: FocusReq?, onTap: (GeoPoint
     val holder = remember { MapHolder() }
     val mv = remember {
         MapView(ctx).apply {
+            setTileSource(TileSourceFactory.MAPNIK)
             setMultiTouchControls(true)
             isTilesScaledToDpi = true
             zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
@@ -184,7 +184,7 @@ fun WorldMap(dark: Boolean, point: GeoPoint?, focus: FocusReq?, onTap: (GeoPoint
         modifier = modifier,
         update = { v ->
             if (holder.dark != dark) {
-                v.setTileSource(if (dark) DARK_TILES else LIGHT_TILES)
+                v.overlayManager.tilesOverlay.setColorFilter(tileFilter(dark))
                 val bgc = android.graphics.Color.parseColor(if (dark) "#0A0A0A" else "#EDEDED")
                 v.overlayManager.tilesOverlay.setLoadingBackgroundColor(bgc)
                 v.overlayManager.tilesOverlay.setLoadingLineColor(bgc)
@@ -231,6 +231,12 @@ fun MapScreen(p: Pal, onToggleTheme: () -> Unit, onDev: () -> Unit) {
         sel = fixed
         selName = name
         if (running) applyMock(ctx, fixed.latitude, fixed.longitude)
+        if (name == null) {
+            scope.launch {
+                val n = withContext(Dispatchers.IO) { reverseNameBlocking(fixed.latitude, fixed.longitude) }
+                if (sel === fixed) selName = n?.full ?: "Unnamed place"
+            }
+        }
     }
 
     fun doSearch() {
@@ -392,17 +398,25 @@ fun MapScreen(p: Pal, onToggleTheme: () -> Unit, onDev: () -> Unit) {
                     }
                     Spacer(Modifier.height(12.dp))
                     AnimatedContent(
+                        targetState = selName ?: "Locating place…",
+                        transitionSpec = { (slideInVertically { it } + fadeIn()) togetherWith (slideOutVertically { -it } + fadeOut()) },
+                        label = "place"
+                    ) { n ->
+                        Text(
+                            n, color = p.ink, fontSize = 17.sp, fontWeight = FontWeight.Bold,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    AnimatedContent(
                         targetState = coords,
                         transitionSpec = { (slideInVertically { it } + fadeIn()) togetherWith (slideOutVertically { -it } + fadeOut()) },
                         label = "coords"
                     ) { c ->
-                        Text(c, color = p.ink, fontSize = 24.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                        Text(
+                            c, color = p.sub, fontSize = 14.sp, fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
                     }
-                    Text(
-                        selName ?: "Dropped pin", color = p.sub, fontSize = 13.sp,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(top = 4.dp)
-                    )
                     Spacer(Modifier.height(18.dp))
                     BigButton(p, if (running) "STOP" else "START", !running, Modifier.fillMaxWidth()) {
                         if (running) stopMock(ctx)
